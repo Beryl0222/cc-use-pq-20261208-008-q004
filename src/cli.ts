@@ -10,6 +10,11 @@ import { editionFor, payloadEvidence, sourceRange, timeline } from './view/audit
 import { parseCursor, scanFile } from './replay/checkpoint.js';
 import { json, readObject, writeExclusive, writeJson } from './replay/output.js';
 import { encodeEvents, validateChunkSize } from './run/encode.js';
+import { packBundle, parseSplitAt, parseSplitBytes } from './bundle/pack.js';
+import { readBundleManifest } from './bundle/manifest.js';
+import { bundlePayloadEvidence, bundleReport, inspectBundle, locateExpanded } from './bundle/inspect.js';
+import { buildBundleCursor, checkBundleCursor, parseBundleCursor } from './bundle/cursor.js';
+import { BundleFault } from './bundle/errors.js';
 
 const commands = {
   inspect: ['file','chunk','salvage','cursor','save'],
@@ -20,6 +25,17 @@ const commands = {
   changes: ['file','before','after','chunk'],
   locate: ['file','from','to','chunk'],
   encode: ['events','output'],
+  pack: ['events','file','output','name','prefix','split-bytes','split-at'],
+  'bundle-pack': ['events','file','output','name','prefix','split-bytes','split-at'],
+  compress: ['events','file','output','name','prefix','split-bytes','split-at'],
+  bundle: ['file','chunk','salvage','cursor','save'],
+  unpack: ['file','chunk','salvage','cursor','save'],
+  'bundle-inspect': ['file','chunk','salvage','cursor','save'],
+  archive: ['file','chunk','salvage','cursor','save'],
+  compressed: ['file','chunk','salvage','cursor','save'],
+  segments: ['file','chunk','salvage','cursor','save'],
+  'bundle-locate': ['file','from','to','chunk','salvage'],
+  'bundle-evidence': ['file','batch','strip','chunk'],
   parts: ['file','chunk','from','to'],
   areas: ['file','layout','chunk'],
   handoff: ['file','desk','chunk','save'],
@@ -28,6 +44,16 @@ const commands = {
   diagnose: ['file','chunks','layout'],
   receipts: ['file','after','limit','district','outcome','chunk'],
 } as const;
+
+const commandAliases: Record<string, string> = {
+  'bundle-pack': 'pack',
+  compress: 'pack',
+  unpack: 'bundle',
+  'bundle-inspect': 'bundle',
+  archive: 'bundle',
+  compressed: 'bundle',
+  segments: 'bundle',
+};
 
 type Command = keyof typeof commands;
 
@@ -91,6 +117,21 @@ async function execute(command: Command, options: Options): Promise<unknown> {
     await writeExclusive(options.get('output'),bytes);
     return { written: bytes.length };
   }
+  if (command === 'pack' || command === 'bundle-pack' || command === 'compress') {
+    const hasEvents = options.has('events');
+    const hasWireFile = options.has('file');
+    demand(hasEvents !== hasWireFile, 'args', 0, 'pack 需要且仅需要 --events 或 --file 之一');
+    const events = hasEvents ? await readObject(options.get('events'), 20 * 1024 * 1024) : undefined;
+    return packBundle({
+      output: options.get('output'),
+      name: options.has('name') ? options.id('name') : 'bundle',
+      prefix: options.has('prefix') ? options.get('prefix') : 'seg',
+      splitBytes: options.has('split-bytes') ? parseSplitBytes(options.get('split-bytes')) : 65_536,
+      splitAt: options.has('split-at') ? parseSplitAt(options.get('split-at')) : undefined,
+      events,
+      wireFile: hasWireFile ? options.get('file') : undefined,
+    });
+  }
   const file = options.get('file');
   if (command === 'compare') return compare(file,validateChunkSize(options.get('first','1')),validateChunkSize(options.get('second','4096')));
   const chunk = validateChunkSize(options.get('chunk','4096'));
@@ -104,6 +145,37 @@ async function execute(command: Command, options: Options): Promise<unknown> {
     const to = options.has('to') ? options.index('to',from+1) : total;
     demand(to <= total,'to',to,'证据范围超出清单');
     return {name,total,receipts:ledger.receipts,parts:sourceParts(slices,from,to)};
+  }
+  if (command === 'bundle' || command === 'unpack' || command === 'bundle-inspect' ||
+      command === 'archive' || command === 'compressed' || command === 'segments') {
+    const manifest = readBundleManifest(await readObject(file, 262_144));
+    const salvage = boolean(options.get('salvage','no'));
+    const cursor = options.has('cursor')
+      ? parseBundleCursor(await readObject(options.get('cursor'), 65_536))
+      : null;
+    const scan = await inspectBundle(file, manifest, { chunk, salvage });
+    const report = bundleReport(scan);
+    if (cursor) report.cursorCheck = checkBundleCursor(cursor, scan, manifest);
+    const currentCursor = buildBundleCursor(scan, manifest);
+    report.cursor = currentCursor;
+    if (options.has('save')) await writeJson(options.get('save'), currentCursor);
+    return report;
+  }
+  if (command === 'bundle-locate') {
+    const manifest = readBundleManifest(await readObject(file, 262_144));
+    const salvage = boolean(options.get('salvage','no'));
+    const scan = await inspectBundle(file, manifest, { chunk, salvage });
+    const total = scan.reader.position;
+    demand(options.has('from') === options.has('to'), 'args', 0, '需同时指定 --from 和 --to');
+    const from = options.has('from') ? options.index('from', 0) : 0;
+    const to = options.has('to') ? options.index('to', from + 1) : total;
+    demand(to <= total, 'to', to, '展开范围超出已核验区间');
+    return { name: manifest.name, total, range: { from, to }, hits: locateExpanded(scan.spans, from, to) };
+  }
+  if (command === 'bundle-evidence') {
+    const manifest = readBundleManifest(await readObject(file, 262_144));
+    const scan = await inspectBundle(file, manifest, { chunk });
+    return bundlePayloadEvidence(scan, options.id('batch'), options.id('strip'));
   }
   if (command === 'diagnose') {
     const sizes = options.get('chunks','1,127,4096').split(',').map(validateChunkSize);
@@ -165,8 +237,12 @@ async function main(args: string[]) {
 try {
   await main(process.argv.slice(2));
 } catch (error) {
-  let report;
-  try { report = multipartError(error); } catch { report = { message: error instanceof Error ? error.message : String(error) }; }
+  let report: unknown;
+  if (error instanceof BundleFault) {
+    report = error.report();
+  } else {
+    try { report = multipartError(error); } catch { report = { message: error instanceof Error ? error.message : String(error) }; }
+  }
   process.stderr.write(json(report));
   process.exitCode = 2;
 }

@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFile, readFile } from 'node:fs/promises';
+import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { batch, day, desk, intake, material, scratch, sha, wire } from './fixtures.js';
+import { inflateRawSync, deflateRawSync } from 'node:zlib';
+import { batch, begin, day, desk, end, intake, material, sample, scratch, sha, wire } from './fixtures.js';
+import { assembleEnvelope } from '../src/bundle/envelope.js';
+import { MAX_EXPANDED_PER_PART } from '../src/bundle/inflate.js';
 
 const program = fileURLToPath(new URL('../src/cli.js',import.meta.url));
 
@@ -64,5 +67,97 @@ await scratch(async directory=>{
   const invalid = spawnSync(process.execPath,[program,'locate','--file',encoded,'--from','9','--to','8'],{encoding:'utf8'});
   assert.equal(invalid.status,2);
   assert.equal(JSON.parse(invalid.stderr).issue,'to');
-  process.stdout.write('冻结覆盖、收据恢复、交接反馈和原文分片出处均通过实际命令验证\n');
+
+  // 压缩分段材料：单个压缩材料分段交付，跨段非 ASCII 观测、出处回核、末段封装损坏与 8 MiB 上限
+  const bundleEvents = [
+    begin('bundle-day', 2, day(8), 'north'),
+    sample('bundle-day', 1, {strip:'b-alpha',note:'早班压缩'}),
+    sample('bundle-day', 2, {strip:'b-beta',state:'drift',note:'跨压缩段的非 ASCII 观测 🧊'}),
+    end('bundle-day', 2),
+  ];
+  const bundleEventsPath = await material(directory,'bundle-events.json',JSON.stringify(bundleEvents));
+  const bundleIce = join(directory,'bundle.ice');
+  assert.equal(cli('encode','--events',bundleEventsPath,'--output',bundleIce).written,wire(bundleEvents).length);
+  const bundleWb = await readFile(bundleIce);
+  const markerAt = bundleWb.indexOf(Buffer.from('跨压缩段的非 ASCII 观测','utf8'));
+  assert.ok(markerAt > 0);
+  const splitBoundary = markerAt + 1; // 切在首个中文字符的 UTF-8 字节内部，使同一帧跨段
+  const bundleManifest = join(directory,'bundle-manifest.json');
+  const packedBundle = cli('pack','--file',bundleIce,'--output',bundleManifest,'--name','day',
+    '--split-at',String(splitBoundary));
+  assert.equal(packedBundle.segmentCount,2);
+  assert.equal(packedBundle.expandedBytes,bundleWb.length);
+  const segNames: string[] = packedBundle.segments.map((item: {name:string}) => item.name);
+
+  const bundleOk = cli('bundle','--file',bundleManifest,'--chunk','2');
+  assert.equal(bundleOk.failure,null);
+  assert.equal(bundleOk.expandedTotal,bundleWb.length);
+  assert.equal(bundleOk.confirmed.receiptCount,1);
+  const betaRecord = bundleOk.confirmed.records.find((item: {event?: {strip?:string}}) => item.event?.strip === 'b-beta');
+  assert.ok(betaRecord);
+  assert.deepEqual(betaRecord.provenance.map((hit: {part:string}) => hit.part),segNames);
+
+  const bundleLocate = cli('bundle-locate','--file',bundleManifest,
+    '--from',String(betaRecord.payload.from),'--to',String(betaRecord.payload.to));
+  const locatedPieces = await Promise.all(bundleLocate.hits.map(async (hit: {part:string;hash:string;fileFrom:number;fileTo:number;localFrom:number;localTo:number}) => {
+    const segment = await readFile(join(directory,hit.part));
+    assert.equal(hit.hash,sha(segment));
+    return inflateRawSync(segment.subarray(hit.fileFrom,hit.fileTo)).subarray(hit.localFrom,hit.localTo);
+  }));
+  assert.deepEqual(Buffer.concat(locatedPieces),bundleWb.subarray(betaRecord.payload.from,betaRecord.payload.to));
+  const bundleEvidence = cli('bundle-evidence','--file',bundleManifest,'--batch','bundle-day','--strip','b-beta');
+  assert.match(bundleEvidence.raw,/跨压缩段的非 ASCII 观测 🧊/);
+
+  const bundleCursor = join(directory,'bundle-cursor.json');
+  const withCursor = cli('bundle','--file',bundleManifest,'--save',bundleCursor);
+  assert.equal(withCursor.cursor.receipts,1);
+
+  const lastSegmentPath = join(directory,segNames[1]);
+  const tamperedTail = await readFile(lastSegmentPath);
+  tamperedTail[tamperedTail.length-1] ^= 0xff; // 破坏末段封装结尾标记
+  await writeFile(lastSegmentPath,tamperedTail);
+  const brokenStrict = spawnSync(process.execPath,[program,'bundle','--file',bundleManifest],{encoding:'utf8'});
+  assert.equal(brokenStrict.status,2);
+  const brokenFault = JSON.parse(brokenStrict.stderr);
+  assert.equal(brokenFault.layer,'container');
+  assert.equal(brokenFault.issue,'tail-marker');
+  assert.equal(brokenFault.part,segNames[1]);
+  assert.equal(brokenFault.offset,tamperedTail.length-1);
+
+  const brokenSalvage = cli('bundle','--file',bundleManifest,'--salvage','yes','--cursor',bundleCursor);
+  assert.equal(brokenSalvage.failure.issue,'tail-marker');
+  assert.equal(brokenSalvage.confirmed.receiptCount,0);
+  assert.ok(!brokenSalvage.confirmed.records.some((item: {event?: {strip?:string}}) => item.event?.strip === 'b-beta'));
+  const unconfirmedBeta = brokenSalvage.unconfirmed[0].frames
+    .find((frame: {event?: {strip?:string}}) => frame.event?.strip === 'b-beta');
+  assert.ok(unconfirmedBeta);
+  assert.deepEqual(unconfirmedBeta.provenance.map((hit: {part:string}) => hit.part),segNames);
+  assert.equal(brokenSalvage.cursorCheck.matched,false);
+  assert.ok(brokenSalvage.cursorCheck.revokedReceipts.some((receipt: {batch:string}) => receipt.batch === 'bundle-day'));
+
+  const capGoodWire = wire(batch('capday'));
+  const capGoodEnv = assembleEnvelope(capGoodWire.length,deflateRawSync(capGoodWire));
+  const capBomb = Buffer.alloc(MAX_EXPANDED_PER_PART + 4096,0);
+  const capBombEnv = assembleEnvelope(MAX_EXPANDED_PER_PART,deflateRawSync(capBomb));
+  await material(directory,'cap0.icb',capGoodEnv);
+  await material(directory,'cap1.icb',capBombEnv);
+  const capManifest = await material(directory,'cap-bundle.json',JSON.stringify({
+    version:2,kind:'ice-bundle',name:'capday',codec:'deflate-raw',segment:'ice-segment-v1',
+    maxExpandedBytes:MAX_EXPANDED_PER_PART,
+    parts:[
+      {name:'cap0.icb',bytes:capGoodEnv.length,hash:sha(capGoodEnv)},
+      {name:'cap1.icb',bytes:capBombEnv.length,hash:sha(capBombEnv)},
+    ],
+  }));
+  const capStrict = spawnSync(process.execPath,[program,'bundle','--file',capManifest],{encoding:'utf8'});
+  assert.equal(capStrict.status,2);
+  const capFault = JSON.parse(capStrict.stderr);
+  assert.equal(capFault.issue,'expansion-limit');
+  assert.equal(capFault.part,'cap1.icb');
+  const capSalvage = cli('bundle','--file',capManifest,'--salvage','yes');
+  assert.equal(capSalvage.failure.issue,'expansion-limit');
+  assert.equal(capSalvage.confirmed.receiptCount,1);
+  assert.equal(capSalvage.confirmed.editions[0].batch,'capday');
+
+  process.stdout.write('冻结覆盖、收据恢复、交接反馈、原文分片出处与压缩分段核对均通过实际命令验证\n');
 });
